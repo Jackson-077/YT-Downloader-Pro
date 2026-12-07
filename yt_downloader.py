@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # YT Downloader Pro
-# Versão: 1.0.12 (Universal Edition - Linux/Windows)
+# Versão: 1.0.13 (Universal Edition - Linux/Windows)
 #
 # Autor: Jackson Q.
 # Downloader gráfico utilizando yt-dlp
@@ -34,7 +34,7 @@ import webbrowser
 # IMPORTANTE: APP_VERSION deve ser igual à tag da release (ex.: tag 1.0.9
 # -> APP_VERSION = "1.0.9"). Os scripts de build (.deb / .iss) leem daqui.
 # -----------------------------------------------------------
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.13"
 GITHUB_REPO = "Jackson-077/YT-Downloader-Pro"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_LATEST_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -74,6 +74,47 @@ if sys.stderr is None:
 SUBPROCESS_FLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 )
+
+
+def corrigir_scroll_customtkinter():
+    """Corrige o erro que enchia o terminal ao rolar o mouse:
+        AttributeError: 'str' object has no attribute 'master'
+    O customtkinter recebe, em alguns eventos (lista suspensa do combobox,
+    janelas de diálogo), o widget como TEXTO em vez de objeto. Aqui
+    convertemos o texto de volta em widget e, se mesmo assim não der,
+    simplesmente ignoramos aquele evento de rolagem."""
+    try:
+        Frame = ctk.CTkScrollableFrame
+        if getattr(Frame, "_yt_scroll_patch", False):
+            return
+        original_valido = Frame._check_if_valid_scroll
+        original_roda = Frame._mouse_wheel_all
+
+        def valido(self, widget, *a, **k):
+            if isinstance(widget, str):
+                try:
+                    widget = self.nametowidget(widget)
+                except Exception:
+                    return False
+            try:
+                return original_valido(self, widget, *a, **k)
+            except AttributeError:
+                return False
+
+        def roda(self, event, *a, **k):
+            try:
+                return original_roda(self, event, *a, **k)
+            except Exception:
+                return None
+
+        Frame._check_if_valid_scroll = valido
+        Frame._mouse_wheel_all = roda
+        Frame._yt_scroll_patch = True
+    except Exception:
+        pass
+
+
+corrigir_scroll_customtkinter()
 
 
 # -----------------------------
@@ -279,63 +320,137 @@ def _versao_ytdlp():
         return "?"
 
 
-def atualizar_via_pip(aviso):
-    """Execução normal (python/venv): pip install -U dos componentes."""
-    antes = _versao_ytdlp()
-    aviso("Atualizando via pip (pode levar um minuto)...")
-    r = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-U",
-         "yt-dlp", "yt-dlp-ejs", "curl_cffi"],
-        capture_output=True, text=True, timeout=900,
-        creationflags=SUBPROCESS_FLAGS,
+COMPONENTES = ("yt-dlp", "yt-dlp-ejs", "curl_cffi")
+
+
+def _versao_pacote(nome):
+    try:
+        from importlib.metadata import version
+        return version(nome)
+    except Exception:
+        return None
+
+
+def _versoes_via_python(python_exe):
+    """Lê as versões instaladas usando um Python novo (o processo atual
+    ainda tem as versões antigas carregadas na memória)."""
+    codigo = (
+        "import json, importlib.metadata as m\n"
+        "r = {}\n"
+        f"for n in {list(COMPONENTES)!r}:\n"
+        "    try:\n"
+        "        r[n] = m.version(n)\n"
+        "    except Exception:\n"
+        "        r[n] = None\n"
+        "print(json.dumps(r))\n"
     )
+    try:
+        out = subprocess.run(
+            [python_exe, "-c", codigo], capture_output=True, text=True,
+            timeout=60, creationflags=SUBPROCESS_FLAGS,
+        ).stdout.strip()
+        return json.loads(out.splitlines()[-1])
+    except Exception:
+        return {}
+
+
+def _resumo_versoes(antes, depois):
+    """Retorna (mudou, texto) comparando as versões antes/depois."""
+    linhas, mudou = [], False
+    for nome in COMPONENTES:
+        a, d = antes.get(nome), depois.get(nome)
+        if a is None and d is None:
+            continue
+        if d and a != d:
+            mudou = True
+            linhas.append(f"• {nome}: {a or 'não instalado'}  →  {d}")
+        else:
+            linhas.append(f"• {nome}: {d or a} (já estava na mais recente)")
+    return mudou, "\n".join(linhas)
+
+
+def atualizar_via_pip(aviso):
+    """Execução normal (python/venv): pip install -U dos componentes.
+    Retorna {"mudou": bool, "texto": resumo das versões}."""
+    antes = {n: _versao_pacote(n) for n in COMPONENTES}
+    aviso("Atualizando via pip (pode levar um minuto)...")
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-U",
+             "--disable-pip-version-check", "--no-input", *COMPONENTES],
+            capture_output=True, text=True, timeout=900,
+            creationflags=SUBPROCESS_FLAGS,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "A atualização demorou demais (mais de 15 minutos). "
+            "Confira sua internet e tente de novo.")
     if r.returncode != 0:
         saida = (r.stderr or r.stdout or "").strip()[-500:]
+        baixo = saida.lower()
         dica = ""
-        if "permission" in saida.lower() or "denied" in saida.lower():
+        if "externally-managed-environment" in baixo:
+            dica = ("\n\nEste Python é gerenciado pelo sistema. Rode o "
+                    "programa dentro de um venv (python3 -m venv venv) e "
+                    "atualize por lá.")
+        elif "permission" in baixo or "denied" in baixo:
             dica = ("\n\nSem permissão para gravar no ambiente. Se o app está "
                     "em /opt/yt-downloader, rode no terminal:\n"
                     "sudo /opt/yt-downloader/venv/bin/pip install -U "
                     "yt-dlp yt-dlp-ejs curl_cffi")
+        elif any(t in baixo for t in ("connection", "resolution", "timed out",
+                                       "network")):
+            dica = "\n\nParece problema de internet. Confira a conexão e tente de novo."
         raise RuntimeError(f"O pip falhou:\n{saida}{dica}")
-    novo = subprocess.run(
-        [sys.executable, "-c",
-         "import yt_dlp.version as v; print(v.__version__)"],
-        capture_output=True, text=True, timeout=60,
-        creationflags=SUBPROCESS_FLAGS,
-    ).stdout.strip() or "?"
-    return f"yt-dlp: {antes} -> {novo}"
+    aviso("Conferindo as versões instaladas...")
+    depois = _versoes_via_python(sys.executable)
+    mudou, resumo = _resumo_versoes(antes, depois)
+    return {"mudou": mudou, "texto": resumo}
 
 
 def atualizar_via_wheels(aviso):
     """App empacotado (sem pip): baixa o yt-dlp e o yt-dlp-ejs do PyPI
-    (wheels puros em Python, conferidos por SHA-256) para UPDATES_DIR."""
-    antes = _versao_ytdlp()
+    (wheels puros em Python, conferidos por SHA-256) para UPDATES_DIR.
+    Só baixa se houver versão nova. Retorna {"mudou": bool, "texto": ...}."""
+    antes = {
+        "yt-dlp": _versao_ytdlp() if _versao_ytdlp() != "?" else None,
+        "yt-dlp-ejs": _versao_pacote("yt-dlp-ejs"),
+    }
+    pacotes = ("yt-dlp", "yt-dlp-ejs")
+    metas = {}
+    for pacote in pacotes:
+        aviso(f"Verificando {pacote}...")
+        meta = requests.get(f"https://pypi.org/pypi/{pacote}/json", timeout=30)
+        meta.raise_for_status()
+        dados = meta.json()
+        arq = next(
+            (u for u in dados["urls"]
+             if u.get("packagetype") == "bdist_wheel"
+             and u["filename"].endswith("py3-none-any.whl")), None)
+        if not arq:
+            raise RuntimeError(f"Wheel universal de {pacote} não encontrado.")
+        metas[pacote] = (dados["info"]["version"], arq)
+
+    if all(antes.get(p) == metas[p][0] for p in pacotes):
+        return {"mudou": False, "texto": "\n".join(
+            f"• {p}: {metas[p][0]} (já estava na mais recente)" for p in pacotes)}
+
     novo_dir = UPDATES_DIR + ".new"
     shutil.rmtree(novo_dir, ignore_errors=True)
     os.makedirs(novo_dir, exist_ok=True)
-    versoes = {}
     try:
-        for pacote in ("yt-dlp", "yt-dlp-ejs"):
-            aviso(f"Baixando {pacote}...")
-            meta = requests.get(f"https://pypi.org/pypi/{pacote}/json", timeout=30)
-            meta.raise_for_status()
-            dados = meta.json()
-            arq = next(
-                (u for u in dados["urls"]
-                 if u.get("packagetype") == "bdist_wheel"
-                 and u["filename"].endswith("py3-none-any.whl")), None)
-            if not arq:
-                raise RuntimeError(f"Wheel universal de {pacote} não encontrado.")
+        for n, pacote in enumerate(pacotes, 1):
+            versao, arq = metas[pacote]
+            aviso(f"Baixando {pacote} {versao} ({n}/{len(pacotes)})...")
             bin_ = requests.get(arq["url"], timeout=120)
             bin_.raise_for_status()
             if hashlib.sha256(bin_.content).hexdigest() != arq["digests"]["sha256"]:
                 raise RuntimeError(f"SHA-256 de {pacote} não confere.")
             with zipfile.ZipFile(io.BytesIO(bin_.content)) as z:
                 z.extractall(novo_dir)
-            versoes[pacote] = dados["info"]["version"]
         if not os.path.isdir(os.path.join(novo_dir, "yt_dlp")):
             raise RuntimeError("Pacote do yt-dlp veio incompleto.")
+        aviso("Instalando...")
         shutil.rmtree(UPDATES_DIR, ignore_errors=True)
         if os.path.exists(UPDATES_DIR):
             # Arquivo em uso (Windows): põe a pasta velha de lado.
@@ -347,7 +462,9 @@ def atualizar_via_wheels(aviso):
                           ignore_errors=True)
     finally:
         shutil.rmtree(novo_dir, ignore_errors=True)
-    return f"yt-dlp: {antes} -> {versoes.get('yt-dlp', '?')}"
+    depois = {p: metas[p][0] for p in pacotes}
+    mudou, resumo = _resumo_versoes(antes, depois)
+    return {"mudou": True, "texto": resumo}
 
 
 def curl_cffi_disponivel():
@@ -358,9 +475,34 @@ def curl_cffi_disponivel():
         return False
 
 
+def _limpar_erro_ytdlp(msg):
+    """Remove o aviso padrão que o yt-dlp cola no fim de erros de extrator
+    ("; please report this issue ... Confirm you are on the latest version").
+    Esse trecho contém "confirm you", que fazia o app achar que o site
+    pedia login e varrer os cookies dos navegadores sem necessidade."""
+    texto = re.sub(r"\x1b\[[0-9;]*m", "", str(msg))
+    texto = re.sub(r"[;,]?\s*please report this issue.*$", "", texto,
+                   flags=re.I | re.S)
+    texto = re.sub(r"confirm you are on the latest version.*$", "", texto,
+                   flags=re.I | re.S)
+    return texto.strip()
+
+
+def erro_pede_atualizacao(erro):
+    """True se o erro é do extrator do yt-dlp (site mudou/yt-dlp velho):
+    atualizar os componentes é o caminho certo, não cookies."""
+    if erro_pede_login(erro):
+        return False
+    bruto = str(erro).lower()
+    limpo = _limpar_erro_ytdlp(erro).lower()
+    termos = ("invalid ciphertext", "no video formats found",
+              "unable to extract", "json object must be")
+    return any(t in limpo for t in termos) or "please report this issue" in bruto
+
+
 def erro_pede_login(msg):
     """True se o erro indica login/anti-bot (aí vale tentar cookies)."""
-    msg = str(msg).lower()
+    msg = _limpar_erro_ytdlp(msg).lower()
     termos = (
         "sign in", "confirm you", "not a bot", "cookies",
         "login required", "private video", "age-restricted",
@@ -394,7 +536,7 @@ def diagnostico():
 
 def erro_sem_formato(erro):
     """True se o yt-dlp não achou nenhum formato de mídia utilizável."""
-    msg = str(erro).lower()
+    msg = _limpar_erro_ytdlp(erro).lower()
     return (
         "requested format is not available" in msg
         or "no video formats found" in msg
@@ -405,9 +547,16 @@ def mensagem_amigavel(erro):
     """Converte erros técnicos do yt-dlp em explicações claras em português."""
     texto = re.sub(r"\x1b\[[0-9;]*m", "", str(erro)).strip()
     texto = re.sub(r"^(ERROR:\s*)+", "", texto)
+    texto = _limpar_erro_ytdlp(texto)
     baixo = texto.lower()
 
     dicas = [
+        (("invalid ciphertext", "no video formats found", "unable to extract"),
+         "O site mudou a proteção dos vídeos e esta versão do yt-dlp ainda "
+         "não consegue ler. Isso NÃO é problema de login nem de cookies.\n\n"
+         "Clique em 'Atualizar componentes', reabra o programa e tente de "
+         "novo. Se continuar igual na versão mais nova, o yt-dlp ainda não "
+         "suporta esse vídeo/site."),
         (("file name too long", "errno 36", "unable to open for writing"),
          "O nome do arquivo ficou longo demais para o sistema (títulos "
          "com chinês/emoji ocupam mais bytes). Isso foi corrigido nesta "
@@ -1452,13 +1601,9 @@ class Downloader:
                 return
 
             erro = mensagem_amigavel(e)
-            self.ui_after(
-                0,
-                lambda erro=erro: messagebox.showerror(
-                    "Erro",
-                    f"Erro ao obter informações:\n\n{erro}"
-                )
-            )
+            self._mostrar_erro(
+                "Erro ao obter informações:", erro,
+                oferecer_atualizar=erro_pede_atualizacao(e))
 
             self.ui_after(
                 0,
@@ -1627,6 +1772,11 @@ class Downloader:
     # Lógica de Download
     # -----------------------------------------
     def start_download(self):
+        if getattr(self, "_atualizando", False):
+            messagebox.showwarning(
+                "Aviso", "Os componentes estão sendo atualizados. "
+                "Aguarde terminar para baixar.")
+            return
         if self.tipo_download == "video" and not self.info:
             messagebox.showwarning("Aviso", "Busque as informações primeiro.")
             return
@@ -2031,13 +2181,9 @@ class Downloader:
                     lambda: self.status_label.configure(text="Erro no download.")
                 )
 
-                self.ui_after(
-                    0,
-                    lambda erro=erro: messagebox.showerror(
-                        "Erro",
-                        f"Erro no download:\n\n{erro}"
-                    )
-                )
+                self._mostrar_erro(
+                    "Erro no download:", erro,
+                    oferecer_atualizar=erro_pede_atualizacao(e))
 
         finally:
             liberar_download(lock_path)
@@ -2250,35 +2396,113 @@ class Downloader:
         with open(self.history_file, "w", encoding="utf-8") as f:
             json.dump(historico, f, indent=4, ensure_ascii=False)
 
-    def atualizar_componentes(self):
-        if not messagebox.askyesno(
-                "Atualizar componentes",
-                "Vai baixar a versão mais recente do yt-dlp e do solver de "
-                "JavaScript do YouTube (yt-dlp-ejs).\n\n"
-                "É preciso internet e reabrir o programa depois. Continuar?"):
+    def atualizar_componentes(self, confirmar=True):
+        if getattr(self, "_atualizando", False):
             return
-        self.update_btn.configure(state="disabled")
+        if str(self.cancel_btn.cget("state")) == "normal":
+            messagebox.showwarning(
+                "Atualizar componentes",
+                "Há um download em andamento. Termine ou cancele o download "
+                "antes de atualizar.")
+            return
+        if confirmar and not messagebox.askyesno(
+                "Atualizar componentes",
+                f"Versão atual do yt-dlp: {_versao_ytdlp()}\n\n"
+                "Vou procurar a versão mais recente do yt-dlp (que lê os "
+                "sites) e do solver de JavaScript do YouTube (yt-dlp-ejs) e "
+                "instalar apenas se houver novidade.\n\n"
+                "É preciso internet. Continuar?"):
+            return
+        self._atualizando = True
+        self.update_btn.configure(
+            state="disabled", text="Atualizando...",
+            fg_color="#6b4f1d", hover_color="#85631f")
+        self.status_label.configure(text="Procurando atualizações...")
+        try:
+            self.progress_bar.configure(mode="indeterminate")
+            self.progress_bar.start()
+        except Exception:
+            pass
         threading.Thread(target=self._run_atualizacao, daemon=True).start()
 
     def _run_atualizacao(self):
         def aviso(t):
             self.ui_after(0, lambda: self.status_label.configure(text=t))
+        resultado, erro = None, None
         try:
             if getattr(sys, "frozen", False):
-                res = atualizar_via_wheels(aviso)
+                resultado = atualizar_via_wheels(aviso)
             else:
-                res = atualizar_via_pip(aviso)
-            aviso("Componentes atualizados. Reabra o programa.")
-            self.ui_after(0, lambda: messagebox.showinfo(
-                "Atualização concluída",
-                f"{res}\n\nFeche e abra o programa para usar a versão nova."))
+                resultado = atualizar_via_pip(aviso)
         except Exception as e:
-            aviso("Falha ao atualizar.")
-            msg = str(e)[:700]
-            self.ui_after(0, lambda: messagebox.showerror(
-                "Erro na atualização", msg))
-        finally:
-            self.ui_after(0, lambda: self.update_btn.configure(state="normal"))
+            erro = (str(e)[:700] or e.__class__.__name__)
+        self.ui_after(0, lambda: self._fim_atualizacao(resultado, erro))
+
+    def _fim_atualizacao(self, resultado, erro):
+        self._atualizando = False
+        try:
+            self.progress_bar.stop()
+            self.progress_bar.configure(mode="determinate")
+            self.progress_bar.set(0)
+        except Exception:
+            pass
+        normal = "Atualizar componentes"
+
+        if erro:
+            self.status_label.configure(text="Falha ao atualizar.")
+            self.update_btn.configure(state="normal", text=normal)
+            messagebox.showerror("Erro na atualização", erro)
+            return
+
+        if not resultado["mudou"]:
+            self.status_label.configure(text="Componentes já estão na versão mais recente.")
+            self.update_btn.configure(state="normal", text=normal)
+            messagebox.showinfo(
+                "Atualizar componentes",
+                "Tudo já está na versão mais recente:\n\n"
+                f"{resultado['texto']}\n\n"
+                "Se um site ainda não funciona, é porque o yt-dlp ainda não "
+                "tem suporte para a mudança que ele fez.")
+            return
+
+        self.status_label.configure(text="Componentes atualizados. Reinicie o programa.")
+        self.update_btn.configure(
+            state="normal", text="Atualizado ✔ (reinicie o programa)",
+            fg_color="#1f6b3a", hover_color="#27854a")
+        if messagebox.askyesno(
+                "Atualização concluída",
+                f"{resultado['texto']}\n\n"
+                "Para usar a versão nova o programa precisa reiniciar. "
+                "Reiniciar agora?"):
+            self.reiniciar_programa()
+
+    def reiniciar_programa(self):
+        """Fecha e abre o programa de novo (para carregar o yt-dlp novo)."""
+        try:
+            cmd = [sys.executable] + (sys.argv[1:] if getattr(sys, "frozen", False)
+                                      else sys.argv)
+            subprocess.Popen(cmd, env=env_limpo_para_filho(),
+                             start_new_session=(sys.platform != "win32"),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            messagebox.showinfo(
+                "Reiniciar",
+                f"Não consegui reabrir sozinho ({e}).\n\n"
+                "Feche e abra o programa manualmente.")
+            return
+        self._sair_para_atualizar()
+
+    def _mostrar_erro(self, prefixo, erro, oferecer_atualizar=False):
+        """Mostra o erro; se for do extrator do yt-dlp, oferece atualizar."""
+        def mostrar():
+            if oferecer_atualizar and not getattr(self, "_atualizando", False):
+                if messagebox.askyesno(
+                        "Erro",
+                        f"{prefixo}\n\n{erro}\n\nDeseja atualizar os componentes agora?"):
+                    self.atualizar_componentes(confirmar=False)
+            else:
+                messagebox.showerror("Erro", f"{prefixo}\n\n{erro}")
+        self.ui_after(0, mostrar)
 
     # -----------------------------------------
     # Atualização do programa (GitHub Releases)
