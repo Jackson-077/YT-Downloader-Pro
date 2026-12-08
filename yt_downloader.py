@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # YT Downloader Pro
-# Versão: 1.0.13 (Universal Edition - Linux/Windows)
+# Versão: 1.0.14 (Universal Edition - Linux/Windows)
 #
 # Autor: Jackson Q.
 # Downloader gráfico utilizando yt-dlp
@@ -22,7 +22,7 @@ import io
 import hashlib
 import queue
 import customtkinter as ctk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from PIL import Image
 from io import BytesIO
 import zipfile
@@ -34,7 +34,7 @@ import webbrowser
 # IMPORTANTE: APP_VERSION deve ser igual à tag da release (ex.: tag 1.0.9
 # -> APP_VERSION = "1.0.9"). Os scripts de build (.deb / .iss) leem daqui.
 # -----------------------------------------------------------
-APP_VERSION = "1.0.13"
+APP_VERSION = "1.0.14"
 GITHUB_REPO = "Jackson-077/YT-Downloader-Pro"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_LATEST_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -556,7 +556,9 @@ def mensagem_amigavel(erro):
          "não consegue ler. Isso NÃO é problema de login nem de cookies.\n\n"
          "Clique em 'Atualizar componentes', reabra o programa e tente de "
          "novo. Se continuar igual na versão mais nova, o yt-dlp ainda não "
-         "suporta esse vídeo/site."),
+         "suporta esse vídeo/site. O app tenta achar o link do stream na página "
+         "sozinho; se não conseguir, dá para colar a URL direta (.m3u8) "
+         "copiada do navegador (F12 > Rede)."),
         (("file name too long", "errno 36", "unable to open for writing"),
          "O nome do arquivo ficou longo demais para o sistema (títulos "
          "com chinês/emoji ocupam mais bytes). Isso foi corrigido nesta "
@@ -707,6 +709,158 @@ def get_video_only_url(url):
         return f"https://www.youtube.com/watch?v={query['v'][0]}"
 
     return url
+
+
+# -----------------------------------------------------------
+# Contorno para sites cujo extrator do yt-dlp está quebrado
+# -----------------------------------------------------------
+# Quando o yt-dlp não consegue ler a página ("invalid ciphertext" / "No video
+# formats found"), o usuário pode colar a URL direta do stream (.m3u8/.mpd/
+# .mp4) copiada do navegador (F12 > Rede). Guardamos aqui o Referer e o
+# título da página original, usados no download.
+STREAM_CFG = {"referer": "", "titulo": ""}
+
+def _host(url):
+    try:
+        return (urlparse(str(url).strip()).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def eh_stream_direto(url):
+    """True se for uma URL http(s) direta de mídia (.m3u8, .mpd ou .mp4)."""
+    try:
+        p = urlparse(str(url).strip())
+    except Exception:
+        return False
+    return (p.scheme in ("http", "https")
+            and bool(re.search(r"\.(m3u8|mpd|mp4)$", p.path, re.I)))
+
+
+def titulo_do_link(url):
+    """Título legível a partir do último trecho do link (plano B, usado
+    quando a página não tem título)."""
+    from urllib.parse import unquote
+    try:
+        trechos = [s for s in urlparse(str(url)).path.split("/") if s]
+        trecho = unquote(trechos[-1])
+    except Exception:
+        return ""
+    trecho = re.sub(r"\.(html?|php|aspx?)$", "", trecho, flags=re.I)
+    texto = re.sub(r"[-_+]+", " ", trecho).strip()
+    return texto[:1].upper() + texto[1:] if texto else ""
+
+
+def achar_m3u8_no_html(html):
+    """Procura no HTML da página a URL .m3u8 principal (a playlist com todas as
+    qualidades). O navegador a pede direto do HTML (preload), então ela costuma
+    aparecer em texto puro mesmo quando o extrator do yt-dlp não decifra os
+    campos do player. Prefere a playlist '_TPL_' e, entre codecs, H.264."""
+    if not html:
+        return None
+    t = (html.replace("\\u0026", "&").replace("\\u003d", "=")
+             .replace("\\u002F", "/").replace("\\/", "/").replace("&amp;", "&"))
+    achados = re.findall(
+        r"https?://[^\s\"'<>\\]+?\.m3u8(?:\?[^\s\"'<>\\]*)?", t)
+    vistos = []
+    for u in achados:
+        if u not in vistos:
+            vistos.append(u)
+    if not vistos:
+        return None
+
+    def prioridade(u):
+        pts = 0
+        baixo = u.lower()
+        if "_TPL_" in u:
+            pts += 4          # playlist principal (todas as qualidades)
+        if re.search(r"/(master|index|playlist|main)[^/]*\.m3u8", baixo):
+            pts += 3          # nomes típicos da playlist principal
+        if ".h264." in u:
+            pts += 2          # toca em qualquer lugar, sem recodificar
+        elif ".av1." in u:
+            pts += 1
+        # Anúncios, prévias e miniaturas animadas não são o vídeo.
+        if re.search(r"(preview|trailer|teaser|thumb|sprite|/ads?/|advert|vast)",
+                     baixo):
+            pts -= 5
+        return -pts
+
+    melhor = sorted(vistos, key=prioridade)[0]
+    # Se o único candidato parece anúncio/prévia, é melhor não achar nada
+    # (cai na janela manual) do que baixar o arquivo errado.
+    return None if prioridade(melhor) > 0 else melhor
+
+
+def titulo_da_html(html):
+    """Título da página (og:title ou <title>), para nomear o arquivo."""
+    if not html:
+        return ""
+    import html as _h
+    padroes = (
+        r"""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)""",
+        r"""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']""",
+        r"<title[^>]*>([^<]+)</title>",
+    )
+    for pad in padroes:
+        m = re.search(pad, html, re.I)
+        if m:
+            t = _h.unescape(m.group(1)).strip()
+            if t:
+                return t[:200]
+    return ""
+
+
+def raiz_do_site(url):
+    """https://dominio/ da página (usado como Referer em sites genéricos)."""
+    try:
+        p = urlparse(str(url).strip())
+        return f"{p.scheme}://{p.netloc}/" if p.scheme and p.netloc else ""
+    except Exception:
+        return ""
+
+
+def descobrir_stream_pagina(url, opts):
+    """Baixa a página (com impressão digital de navegador quando possível) e
+    tenta achar a URL do stream nela. Retorna (url_ou_None, titulo_da_pagina)."""
+    from yt_dlp.networking import Request
+    base = {k: v for k, v in opts.items()
+            if k in ("socket_timeout", "force_ipv4", "nocolor", "logger")}
+    base.update({"quiet": True, "no_warnings": True})
+    tentativas = []
+    if curl_cffi_disponivel():
+        tentativas.append(
+            {"impersonate": ImpersonateTarget.from_str("chrome-133:macos-15")})
+    tentativas.append({})
+    html = ""
+    for ext in tentativas:
+        try:
+            with YoutubeDL(base) as ydl:
+                resp = ydl.urlopen(Request(url, extensions=ext))
+                html = resp.read().decode("utf-8", "replace")
+            if html:
+                break
+        except Exception:
+            continue
+    achado = achar_m3u8_no_html(html)
+    titulo = titulo_da_html(html)
+    try:
+        if achado:
+            print(f"[Contorno] Stream achado na página: {achado[:90]}...")
+        else:
+            print(f"[Contorno] Página lida ({len(html)} bytes), "
+                  f"mas nenhuma URL .m3u8 encontrada nela.")
+    except Exception:
+        pass
+    return achado, titulo
+
+
+def aplicar_titulo_stream(info):
+    """Em modo 'URL direta', troca o título genérico (ex.: 'master') pelo
+    título da página original."""
+    titulo = STREAM_CFG.get("titulo")
+    if titulo and isinstance(info, dict):
+        info["title"] = titulo
 
 
 # cookies.txt guardado pelo usuário (só é pedido quando nada mais funciona).
@@ -1412,6 +1566,16 @@ class Downloader:
         if curl_cffi_disponivel():
             opts["impersonate"] = ImpersonateTarget.from_str("chrome-133:macos-15")
 
+        # Stream direto copiado do navegador (contorno para extrator quebrado):
+        # o CDN costuma exigir o Referer/Origin do site de origem.
+        if STREAM_CFG.get("referer"):
+            _ref = STREAM_CFG["referer"]
+            _p = urlparse(_ref)
+            opts["http_headers"] = {
+                "Referer": _ref,
+                "Origin": f"{_p.scheme}://{_p.netloc}",
+            }
+
         # Nomes de arquivo seguros no Windows (remove : ? " etc.).
         if sys.platform == "win32":
             opts["windowsfilenames"] = True
@@ -1479,7 +1643,7 @@ class Downloader:
         self.status_label.configure(text="Buscando informações...")
         threading.Thread(target=self.get_info, args=(url,), daemon=True).start()
 
-    def get_info(self, url, _retry=False):
+    def get_info(self, url, _retry=False, _stream=False):
         try:
             ydl_opts_fast = self.get_common_opts()
             ydl_opts_fast.update({
@@ -1580,6 +1744,7 @@ class Downloader:
                 if (info_raw.get("formats") and info_raw.get("title")
                         and info_raw.get("_type", "video") == "video"
                         and self.video_url == url):
+                    aplicar_titulo_stream(info_raw)
                     self.info = info_raw
                     self.ui_after(0, lambda: self.update_ui_video(self.info))
                     return
@@ -1589,6 +1754,29 @@ class Downloader:
         except Exception as e:
             # Captura a mensagem agora: a variável "e" deixa de existir ao
             # sair do except e a lambda roda depois, na thread principal.
+            # Extrator do site quebrado (ex.: erro "invalid ciphertext"):
+            # procura a URL do stream (.m3u8) na própria página e, se não
+            # achar, pede a URL copiada do navegador. Vale para qualquer site
+            # (o YouTube tem tratamento próprio).
+            if (not _stream and not eh_stream_direto(url)
+                    and not eh_youtube(url)
+                    and not erro_pede_login(e) and erro_pede_atualizacao(e)):
+                self.ui_after(0, lambda: self.status_label.configure(
+                    text="Procurando o link do stream na página..."))
+                novo, titulo_pag = descobrir_stream_pagina(
+                    url, self.get_common_opts())
+                if not novo:
+                    # Não achou sozinho: pede a URL copiada do navegador.
+                    novo = self.perguntar_url_stream(url)
+                if novo:
+                    STREAM_CFG["referer"] = raiz_do_site(url)
+                    STREAM_CFG["titulo"] = titulo_pag or titulo_do_link(url)
+                    self.ui_after(0, lambda: self.status_label.configure(
+                        text="Tentando com a URL direta do stream..."))
+                    self.get_info(novo, _stream=True)
+                    return
+                # Cancelou: segue para a mensagem de erro normal abaixo.
+
             if not _retry and erro_pede_login(e):
                 # Navegadores já foram varridos sem sucesso: pede o login.
                 if self.perguntar_cookies_txt(e):
@@ -1634,6 +1822,7 @@ class Downloader:
             self.info = extrair_info_com_fallback(
                 ydl_opts, url, download=False
             )
+            aplicar_titulo_stream(self.info)
 
             self.ui_after(
                 0,
@@ -2294,6 +2483,8 @@ class Downloader:
         self.status_label.configure(text="Campos limpos.")
 
     def reset_ui_state(self):
+        STREAM_CFG["referer"] = ""
+        STREAM_CFG["titulo"] = ""
         self.info = None
         self.playlist_info = None
         self.tipo_download = "video"
@@ -2364,6 +2555,40 @@ class Downloader:
         self.ui_after(0, perguntar)
         pronto.wait()
         return resultado["retry"]
+
+    def perguntar_url_stream(self, url_pagina):
+        """Chamado de uma thread de trabalho quando o extrator do site está
+        quebrado. Pede a URL direta do stream (.m3u8/.mpd/.mp4) copiada do
+        navegador. Retorna a URL, ou None se o usuário cancelou."""
+        resultado = {"url": None}
+        pronto = threading.Event()
+
+        def perguntar():
+            try:
+                texto = (
+                    "O yt-dlp não consegue ler este site no momento\n"
+                    "(o site mudou a proteção dos vídeos).\n\n"
+                    "Contorno: abra o vídeo no navegador, aperte F12 e vá na\n"
+                    "aba Rede (Network). Filtre por 'm3u8', recarregue a\n"
+                    "página, clique com o botão direito no arquivo .m3u8 e\n"
+                    "escolha Copiar > Copiar URL. Cole a URL abaixo:\n"
+                    "(a URL expira; use logo depois de copiar)"
+                )
+                valor = simpledialog.askstring("URL direta do stream", texto)
+                valor = (valor or "").strip()
+                if valor and eh_stream_direto(valor):
+                    resultado["url"] = valor
+                elif valor:
+                    messagebox.showwarning(
+                        "URL inválida",
+                        "A URL precisa começar com http(s) e terminar em "
+                        ".m3u8, .mpd ou .mp4.")
+            finally:
+                pronto.set()
+
+        self.ui_after(0, perguntar)
+        pronto.wait()
+        return resultado["url"]
 
     def load_config(self):
         if os.path.exists(self.config_file):
